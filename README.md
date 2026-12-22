@@ -10,9 +10,6 @@ Created by **Umar Abdullaev**
 * **Desktop Environment:** Classic retro-style window manager with desktop icons (*This PC*, *Recycle Bin*), draggable windows, a *Start* menu, real-time CMOS clock, and wallpaper support.
 * **Tiny Footprint:** The entire installed system image is only **88 KB**.
 
-## Screenshots
-
-*(Drag and drop your setup and desktop screenshots right here in the GitHub editor)*
 
 ## How to Run
 
