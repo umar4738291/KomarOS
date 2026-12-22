@@ -1,7 +1,382 @@
-KomarOS/
-├── src/
-│   ├── boot/        # Bootloaders (BOOT.BIN, disk loader)
-│   ├── setup/       # Installer source code (setup.c, rt.h)
-│   └── kernel/      # Desktop environment, window manager, drivers
-├── KomarOS.iso
-└── README.md
+/* KomarOS Setup v2 */
+#include "rt.h"
+
+/* patched by the build script */
+volatile struct { char magic[4]; u32 res_lba, res_cnt, pay_lba, pay_cnt, pay_sum; } cfg =
+    { {'K','C','F','G'}, 0, 0, 0, 0, 0 };
+
+#define TXT   RGB(28, 34, 46)
+#define DIM   RGB(110, 118, 134)
+#define ACC   RGB(24, 98, 214)
+#define RED   RGB(200, 40, 40)
+#define GRN   RGB(24, 140, 68)
+#define WIN_W 620
+#define WIN_H 420
+
+static int WX, WY;
+struct disk { u8 drv; u32 sectors; };
+static struct disk disks[8];
+static int ndisk, dsel, dtop;
+static int page;             /* 0 welcome 1 disk 2 confirm 3 install 4 finish */
+static int dialog, pct, errc;
+static const char *stepmsg = "";
+static int hover = -1, pressed = -1;
+static u8 pbuf[32];
+
+#define B_BACK 0
+#define B_NEXT 1
+#define B_CANCEL 2
+#define B_YES 3
+#define B_NO 4
+
+static int bxf(int b)
+{
+    switch (b) {
+    case B_BACK: return WX + WIN_W - 3 * 112 - 14;
+    case B_NEXT: return WX + WIN_W - 2 * 112 - 8;
+    case B_CANCEL: return WX + WIN_W - 112 - 2;
+    case B_YES: return gW / 2 - 118;
+    default: return gW / 2 + 8;
+    }
+}
+static int byf(int b) { return b >= B_YES ? (int)gH / 2 + 26 : WY + WIN_H - 46; }
+static int bwf(int b) { return b >= B_YES ? 110 : 104; }
+static int hit(int x, int y, int w, int h) { return mx >= x && mx < x + w && my >= y && my < y + h; }
+static int btn_hit(int b) { return hit(bxf(b), byf(b), bwf(b), 30); }
+
+static void button(int b, const char *label, int en)
+{
+    int x = bxf(b), y = byf(b), w = bwf(b);
+    int dn = pressed == b && btn_hit(b) && (mbtn & 1) && en;
+    int hv = hover == b && en;
+    u32 t = dn ? RGB(188, 200, 224) : hv ? RGB(236, 244, 255) : RGB(251, 252, 254);
+    u32 bt = dn ? RGB(166, 182, 210) : hv ? RGB(200, 220, 250) : RGB(224, 229, 238);
+    gradv(x, y, w, 30, t, bt);
+    frame(x, y, w, 30, en ? (hv ? ACC : RGB(112, 126, 152)) : RGB(192, 196, 206));
+    text_c(0, x + w / 2, y + 7 + dn, label, en ? TXT : RGB(160, 165, 176));
+}
+
+static void mb_text(char *out, u32 sectors)
+{
+    char t[12]; u32 mb = sectors / 2048;
+    if (mb >= 1024) {
+        u32 g10 = mb * 10 / 1024;
+        utoa(g10 / 10, out); scat(out, ","); utoa(g10 % 10, t); scat(out, t); scat(out, " ГБ");
+    } else { utoa(mb, out); scat(out, " МБ"); }
+}
+
+static void detect(void)
+{
+    u32 d;
+    ndisk = 0; dsel = 0; dtop = 0;
+    for (d = 0x80; d < 0x88 && ndisk < 8; d++) {
+        u32 r, lo, hi;
+        if (d == boot_drive) continue;
+        r = bios_int13(0x4100, d, 0, 0x55AA); enter_unreal();
+        if (r >> 16) continue;
+        memset(pbuf, 0, 32); pbuf[0] = 0x1A;
+        r = bios_int13(0x4800, d, (u32)(u16)(u32)pbuf, 0); enter_unreal();
+        if (r >> 16) continue;
+        lo = *(u32 *)(pbuf + 16); hi = *(u32 *)(pbuf + 20);
+        if (hi) lo = 0xFFFFFFFF;
+        if (lo < 40960) continue;                 /* need ~20 MB */
+        disks[ndisk].drv = d; disks[ndisk].sectors = lo; ndisk++;
+    }
+}
+
+/* ---------- drawing ---------- */
+static const char *steps[4] = { "Приветствие", "Выбор диска", "Установка", "Завершение" };
+
+static void draw_background(void)
+{
+    clip_all();
+    gradv(0, 0, gW, gH, RGB(8, 40, 110), RGB(30, 118, 214));
+    text(1, 18, 14, "KomarOS", RGB(255, 255, 255));
+}
+
+static void draw_window_frame(void)
+{
+    int i, cur = page == 0 ? 0 : page < 3 ? 1 : page == 3 ? 2 : 3;
+    fillr_a(WX + 6, WY + 8, WIN_W, WIN_H, 0, 90);                    /* shadow */
+    fillr(WX, WY, WIN_W, WIN_H, RGB(244, 246, 250));
+    frame(WX, WY, WIN_W, WIN_H, RGB(20, 52, 120));
+    gradv(WX + 1, WY + 1, WIN_W - 2, 31, RGB(36, 98, 200), RGB(22, 62, 150));
+    icon(6, 0, WX + 8, WY + 6);
+    text(1, WX + 34, WY + 7, "Установка KomarOS", RGB(255, 255, 255));
+    gradv(WX + 1, WY + 32, 170, WIN_H - 32 - 56, RGB(18, 58, 140), RGB(8, 28, 86));
+    text(1, WX + 16, WY + 48, "KomarOS", RGB(255, 255, 255));
+    text(0, WX + 16, WY + 68, "версия 1.0", RGB(150, 190, 250));
+    for (i = 0; i < 4; i++) {
+        int y = WY + 112 + i * 34;
+        u32 c = i == cur ? RGB(255, 255, 255) : i < cur ? RGB(150, 200, 255) : RGB(96, 120, 170);
+        fillr(WX + 16, y + 5, 10, 10, i < cur ? RGB(110, 210, 140) : i == cur ? RGB(255, 255, 255) : RGB(60, 86, 140));
+        text(i == cur ? 1 : 0, WX + 36, y, steps[i], c);
+    }
+    fillr(WX + 1, WY + WIN_H - 56, WIN_W - 2, 1, RGB(200, 206, 218));
+}
+
+static void head(const char *s, u32 c) { text(1, WX + 190, WY + 50, s, c); fillr(WX + 190, WY + 76, WIN_W - 210, 1, RGB(206, 212, 224)); }
+static void ln(int row, const char *s, u32 c) { text(0, WX + 190, WY + 92 + row * 22, s, c); }
+
+static void page_welcome(void)
+{
+    text(2, WX + 188, WY + 44, "KomarOS", ACC);
+    text(1, WX + 190, WY + 112, "Добро пожаловать в установку", TXT);
+    ln(2, "Мастер установит KomarOS на жёсткий диск", TXT);
+    ln(3, "этого компьютера.", TXT);
+    ln(5, "Работают мышь и клавиатура:", TXT);
+    ln(6, "Enter — Далее,  Backspace — Назад,  Esc — Отмена", DIM);
+    ln(8, "Нажмите «Далее», чтобы продолжить.", TXT);
+}
+
+static void page_disk(void)
+{
+    int i;
+    head("Куда установить KomarOS?", ACC);
+    ln(0, "Выберите диск:", TXT);
+    fillr(WX + 190, WY + 122, 410, 5 * 40 + 4, RGB(255, 255, 255));
+    frame(WX + 190, WY + 122, 410, 5 * 40 + 4, RGB(160, 170, 190));
+    if (!ndisk) text(0, WX + 204, WY + 140, "Жёсткие диски не найдены (нужен диск от 20 МБ).", RED);
+    for (i = 0; i < 5 && dtop + i < ndisk; i++) {
+        char s[48], t[16]; int k = dtop + i, y = WY + 124 + i * 40;
+        scopy(s, "Диск "); utoa(k + 1, t); scat(s, t); scat(s, "  —  "); mb_text(t, disks[k].sectors); scat(s, t);
+        if (k == dsel) { gradv(WX + 192, y, 406, 38, RGB(60, 130, 230), RGB(30, 96, 200)); }
+        icon(4, 1, WX + 200, y - 2);
+        text(1, WX + 260, y + 4, s, k == dsel ? RGB(255, 255, 255) : TXT);
+        scopy(s, "BIOS-диск "); utoa(disks[k].drv, t); scat(s, t);
+        text(0, WX + 260, y + 21, s, k == dsel ? RGB(215, 232, 255) : DIM);
+    }
+    text(1, WX + 190, WY + 340, "Внимание: выбранный диск будет полностью стёрт!", RED);
+}
+
+static void page_confirm(void)
+{
+    char s[48], t[16];
+    head("Готово к установке", ACC);
+    ln(0, "KomarOS будет установлена на:", TXT);
+    scopy(s, "Диск "); utoa(dsel + 1, t); scat(s, t); scat(s, "  —  "); mb_text(t, disks[dsel].sectors); scat(s, t);
+    icon(4, 1, WX + 200, WY + 126);
+    text(1, WX + 260, WY + 138, s, ACC);
+    ln(5, "ВСЕ ДАННЫЕ НА ЭТОМ ДИСКЕ БУДУТ УНИЧТОЖЕНЫ.", RED);
+    ln(7, "Нажмите «Установить», чтобы начать.", TXT);
+}
+
+static void page_install(void)
+{
+    char s[8]; int bw = 380, fill = bw * pct / 100, k;
+    head("Установка KomarOS", ACC);
+    text(0, WX + 190, WY + 108, stepmsg, TXT);
+    fillr(WX + 190, WY + 150, bw, 24, RGB(222, 227, 237));
+    frame(WX + 190, WY + 150, bw, 24, RGB(150, 162, 186));
+    gradv(WX + 191, WY + 151, fill > 2 ? fill - 2 : 0, 22, RGB(90, 170, 255), RGB(28, 104, 218));
+    for (k = (int)((ticks() * 6) % 48) - 48; k < fill - 2; k += 48)        /* moving shine */
+        if (k > 0) fillr_a(WX + 191 + k, WY + 151, 14 < fill - 2 - k ? 14 : fill - 2 - k, 22, RGB(255, 255, 255), 70);
+    utoa(pct, s); scat(s, " %");
+    text_c(1, WX + 190 + bw / 2, WY + 188, s, TXT);
+    ln(6, "Пожалуйста, подождите. Не выключайте компьютер.", DIM);
+}
+
+static void page_finish(void)
+{
+    if (!errc) {
+        head("Установка завершена", GRN);
+        ln(0, "KomarOS успешно установлена.", TXT);
+        ln(2, "Извлеките установочный диск (ISO) и нажмите", TXT);
+        ln(3, "«Перезагрузка», чтобы запустить KomarOS.", TXT);
+    } else if (errc == 2) {
+        head("Установочный образ (ISO) потерян", RED);
+        ln(0, "Не удаётся прочитать установочный носитель.", TXT);
+        ln(1, "Возможно, ISO был отключён или извлечён.", TXT);
+        ln(3, "Подключите ISO обратно и нажмите «Повторить».", TXT);
+        ln(4, "Диск мог остаться недописанным — установка", DIM);
+        ln(5, "начнётся с начала.", DIM);
+    } else {
+        head("Ошибка установки", RED);
+        ln(0, errc == 1 ? "Нет доступа к выбранному диску." :
+              errc == 3 ? "Не удалось записать данные на диск." :
+              errc == 4 ? "Не удалось проверить загрузочный сектор." :
+                          "Установочный образ повреждён (контрольная сумма).", TXT);
+        ln(2, "Нажмите «Повторить» или перезагрузите компьютер.", TXT);
+    }
+}
+
+static void draw_buttons(void)
+{
+    int ok = !errc;
+    button(B_BACK, "‹ Назад", page == 1 || page == 2);
+    button(B_NEXT, page == 2 ? "Установить" : page == 4 ? (ok ? "Перезагрузка" : "Повторить") : "Далее ›",
+           page == 0 || (page == 1 && ndisk > 0) || page == 2 || page == 4);
+    button(B_CANCEL, page == 4 && !ok ? "Перезагрузка" : "Отмена", page < 3 || (page == 4 && !ok));
+}
+
+static void draw_cancel(void)
+{
+    int x = gW / 2 - 140, y = gH / 2 - 60;
+    fillr_a(0, 0, gW, gH, 0, 110);
+    fillr(x, y, 280, 140, RGB(246, 248, 252)); frame(x, y, 280, 140, RGB(20, 52, 120));
+    gradv(x + 1, y + 1, 278, 26, RGB(36, 98, 200), RGB(22, 62, 150));
+    text(1, x + 10, y + 5, "Выход из установки", RGB(255, 255, 255));
+    text(0, x + 16, y + 44, "KomarOS ещё не установлена.", TXT);
+    text(0, x + 16, y + 64, "Выйти из программы установки?", TXT);
+    button(B_YES, "Да", 1); button(B_NO, "Нет", 1);
+}
+
+static void redraw(void)
+{
+    clip_set(WX - 8, WY - 8, WIN_W + 24, WIN_H + 24);
+    gradv(0, 0, gW, gH, RGB(8, 40, 110), RGB(30, 118, 214));
+    draw_window_frame();
+    switch (page) {
+    case 0: page_welcome(); break;
+    case 1: page_disk(); break;
+    case 2: page_confirm(); break;
+    case 3: page_install(); break;
+    default: page_finish(); break;
+    }
+    draw_buttons();
+    clip_all();
+    if (dialog) { draw_cancel(); present_rect(0, 0, gW, gH); }
+    else present_rect(WX - 8, WY - 8, WIN_W + 24, WIN_H + 24);
+    pcx = -100; cursor_show();
+}
+
+/* ---------- installation ---------- */
+static void do_install(void)
+{
+    u32 total = cfg.pay_cnt, done = 0, sum = 0, k, chunk;
+    int lastpct = -1;
+    struct disk *D = &disks[dsel];
+    errc = 0; pct = 0; stepmsg = "Подготовка диска…"; redraw();
+    if (!total) { errc = 5; return; }
+    if (disk_io(0, D->drv, 0, 1, SEG_BUF, 0)) { errc = 1; return; }
+    if (disk_io(0, boot_drive, cfg.pay_lba, 1, SEG_BUF, 0)) { errc = 2; return; }
+    delay_ticks(9);
+    while (done < total) {
+        chunk = total - done; if (chunk > 8) chunk = 8;
+        mouse_poll();
+        if (disk_io(0, boot_drive, cfg.pay_lba + done, chunk, SEG_BUF, 0)) { errc = 2; return; }
+        for (k = 0; k < chunk * 512; k++) sum = sum_step(sum, lin_peek32(LIN_BUF + k * 4));
+        if (done == 0) {                           /* partition table: FAT16 partition at LBA 128 */
+            for (k = 446; k < 462; k++) lin_poke8(LIN_BUF + k, 0);
+            lin_poke8(LIN_BUF + 446, 0x80);
+            lin_poke8(LIN_BUF + 447, 0xFE); lin_poke8(LIN_BUF + 448, 0xFF); lin_poke8(LIN_BUF + 449, 0xFF);
+            lin_poke8(LIN_BUF + 450, 0x06);
+            lin_poke8(LIN_BUF + 451, 0xFE); lin_poke8(LIN_BUF + 452, 0xFF); lin_poke8(LIN_BUF + 453, 0xFF);
+            lin_poke32(LIN_BUF + 454, 128);
+            lin_poke32(LIN_BUF + 458, 32768);
+        }
+        if (disk_io(1, D->drv, done * 4, chunk * 4, SEG_BUF, 0)) { errc = 3; return; }
+        done += chunk;
+        pct = (int)(done * 100 / total);
+        stepmsg = pct < 8 ? "Подготовка диска…" : pct < 94 ? "Копирование файлов системы…" : "Запись загрузчика…";
+        if (pct != lastpct) { lastpct = pct; redraw(); }
+    }
+    stepmsg = "Проверка…"; redraw();
+    if (sum != cfg.pay_sum) { errc = 5; return; }
+    if (disk_io(0, D->drv, 0, 1, SEG_BUF, 0) || lin_peek8(LIN_BUF + 510) != 0x55 || lin_peek8(LIN_BUF + 511) != 0xAA) { errc = 4; return; }
+    pct = 100; stepmsg = "Готово"; redraw(); delay_ticks(9);
+}
+
+static void go_next(void)
+{
+    if (page == 0) { detect(); page = 1; }
+    else if (page == 1) { if (ndisk > 0) page = 2; }
+    else if (page == 2) { page = 3; do_install(); page = 4; }
+    else if (page == 4) {
+        if (!errc) reboot();
+        page = 3; do_install(); page = 4;
+    }
+    redraw();
+}
+static void go_back(void) { if (page == 1) page = 0; else if (page == 2) page = 1; redraw(); }
+static void select_disk(int k)
+{
+    if (k < 0 || k >= ndisk) return;
+    dsel = k;
+    if (dsel < dtop) dtop = dsel;
+    if (dsel >= dtop + 5) dtop = dsel - 4;
+}
+static void on_key(u32 k)
+{
+    u8 a = k & 0xFF, s = (k >> 8) & 0xFF;
+    if (dialog) {
+        if (a == 'y' || a == 'Y' || a == 13) reboot();
+        if (a == 'n' || a == 'N' || a == 27) { dialog = 0; redraw(); }
+        return;
+    }
+    if (page == 3) return;
+    if (a == 13) { go_next(); return; }
+    if (a == 8 && (page == 1 || page == 2)) { go_back(); return; }
+    if (a == 27) { if (page < 3) { dialog = 1; redraw(); } else if (page == 4 && errc) reboot(); return; }
+    if (page == 1) {
+        if (s == 0x48) select_disk(dsel - 1);
+        else if (s == 0x50) select_disk(dsel + 1);
+        else if (a >= '1' && a <= '8') select_disk(a - '1');
+        else return;
+        redraw();
+    }
+}
+static u32 last_tick; static int last_item = -1;
+static void on_down(void)
+{
+    int b;
+    pressed = -1;
+    if (dialog) { pressed = btn_hit(B_YES) ? B_YES : btn_hit(B_NO) ? B_NO : -1; redraw(); return; }
+    for (b = 0; b < 3; b++) if (btn_hit(b)) pressed = b;
+    if (page == 1 && hit(WX + 190, WY + 122, 410, 204)) {
+        int k = dtop + (my - WY - 124) / 40;
+        if (k >= 0 && k < ndisk) {
+            u32 now = ticks();
+            if (k == last_item && ((now - last_tick) & 0xFFFF) < 10) { select_disk(k); go_next(); return; }
+            last_item = k; last_tick = now; select_disk(k);
+        }
+    }
+    redraw();
+}
+static void on_up(void)
+{
+    int p = pressed;
+    pressed = -1;
+    if (p < 0 || !btn_hit(p)) { redraw(); return; }
+    if (dialog) { if (p == B_YES) reboot(); dialog = 0; redraw(); return; }
+    if (page == 3) { redraw(); return; }
+    if (p == B_NEXT) go_next();
+    else if (p == B_BACK) go_back();
+    else if (p == B_CANCEL) { if (page < 3) { dialog = 1; redraw(); } else if (page == 4 && errc) reboot(); else redraw(); }
+    else redraw();
+}
+
+static void fatal(const char *m) { puts_tm(m); for (;;) __asm__ volatile("hlt"); }
+
+void kmain(void)
+{
+    u32 i, n;
+    enter_unreal();
+    if (bios_extkb() < 14000) fatal("KomarOS Setup: at least 16 MB of RAM is required.\n");
+    for (i = 0; i < cfg.res_cnt; i += 8) {
+        n = cfg.res_cnt - i; if (n > 8) n = 8;
+        if (disk_io(0, boot_drive, cfg.res_lba + i, n, SEG_BUF, 0))
+            fatal("KomarOS Setup: install media (ISO) is lost or unreadable.\n");
+        lin_copy(LIN_FONT + i * 2048, LIN_BUF, n * 512);
+    }
+    if (!video_init()) fatal("KomarOS Setup: no 32-bit VBE video mode (640x480 or larger).\n");
+    font_init();
+    mouse_init();
+    WX = ((int)gW - WIN_W) / 2; WY = ((int)gH - WIN_H) / 2;
+    clip_all(); gradv(0, 0, gW, gH, RGB(8, 40, 110), RGB(30, 118, 214));
+    text(1, 18, 14, "KomarOS", RGB(255, 255, 255));
+    present_rect(0, 0, gW, gH);
+    redraw();
+    for (;;) {
+        int hv = -1, b;
+        mouse_poll();
+        if (ev_down) { ev_down = 0; on_down(); }
+        if (ev_up) { ev_up = 0; on_up(); }
+        i = bios_key_peek();
+        if (i) on_key(bios_key_get());
+        enter_unreal();
+        for (b = 0; b < (dialog ? 5 : 3); b++) if ((!dialog && b < 3 || dialog && b >= 3) && btn_hit(b)) hv = b;
+        if (hv != hover) { hover = hv; redraw(); }
+        cursor_update();
+    }
+}
