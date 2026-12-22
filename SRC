@@ -1,0 +1,7 @@
+KomarOS/
+├── src/
+│   ├── boot/        # Bootloaders (BOOT.BIN, disk loader)
+│   ├── setup/       # Installer source code (setup.c, rt.h)
+│   └── kernel/      # Desktop environment, window manager, drivers
+├── KomarOS.iso
+└── README.md
