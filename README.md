@@ -22,3 +22,16 @@ qemu-system-i386 -cdrom KOMAROS.ISO -hda disk.img -boot d
 1. Create a new virtual machine (**Guest OS:** Other / MS-DOS, **Firmware:** Legacy BIOS).
 2. Attach `KOMAROS.ISO` to the virtual CD/DVD drive.
 3. Boot the VM and follow the on-screen installation wizard.
+
+## Project Structure
+
+```text
+KomarOS/
+├── src/
+│   ├── boot/        # Bootloaders (BOOT.BIN, disk loader)
+│   ├── setup/       # Installer source code (setup.c, rt.h)
+│   └── kernel/      # Desktop environment, window manager, drivers
+├── KomarOS.iso      # Bootable CD-ROM ISO image
+└── README.md
+```
+
